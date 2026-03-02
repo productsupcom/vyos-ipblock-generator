@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.8', '3.9', '3.10', '3.11']
+        python-version: ['3.8', '3.9', '3.10', '3.11', '3.12']
 
     steps:
     - name: Checkout code
@@ -96,7 +96,7 @@ jobs:
         # Test with minimal data
         generator = generate_blocklist.BlocklistGenerator(dry_run=True, verbose=True)
 
-        # Test line filtering
+        # Test line filtering with IPs and invalid entries
         test_data = '''
         # This is a comment
         192.168.1.1
@@ -109,6 +109,36 @@ jobs:
         total_filtered = len(ipv4_filtered) + len(ipv6_filtered)
         assert total_filtered == 3, f'Expected 3 valid IPs, got {total_filtered}'
         print(f'Line filtering test passed: {ipv4_filtered}, {ipv6_filtered}')
+
+        # Test line filtering with domain resolution
+        test_data_with_domains = '''
+        # IP addresses
+        192.168.1.1
+        10.0.0.0/8
+        
+        # Domains (will be resolved or skipped if DNS unavailable)
+        localhost
+        google.com
+        
+        # Invalid entries
+        invalid-ip-format
+        '''
+        ipv4_domains, ipv6_domains = generator._filter_lines(test_data_with_domains)
+        total_with_domains = len(ipv4_domains) + len(ipv6_domains)
+        # Should have at least the 2 manual IPs, domains may resolve depending on DNS
+        assert total_with_domains >= 2, f'Expected at least 2 valid entries, got {total_with_domains}'
+        print(f'Domain resolution test passed: IPv4={ipv4_domains}, IPv6={ipv6_domains}')
+        
+        # Verify specific domain resolution
+        print('\nTesting specific domain resolution...')
+        google_ips = generator._resolve_domain_to_ips('google.com')
+        assert google_ips, 'google.com should resolve to at least one IP address'
+        print(f'✓ google.com resolved to: {google_ips}')
+        
+        # Verify localhost resolution
+        localhost_ips = generator._resolve_domain_to_ips('localhost')
+        assert any(ip in ['127.0.0.1', '::1'] for ip in localhost_ips), f'localhost should resolve to 127.0.0.1 or ::1, got {localhost_ips}'
+        print(f'✓ localhost resolved to: {localhost_ips}')
 
         # Test CIDR conversion
         cidr_list_v4 = generator._convert_to_cidr_v4(ipv4_filtered)
@@ -124,6 +154,257 @@ jobs:
         assert total_deduplicated <= total_cidr, 'Deduplication should not increase count'
         print(f'Deduplication test passed: {total_deduplicated} entries')
         "
+
+  test-ip-deduplication:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.11'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install requests
+
+    - name: Test IPv4 exact duplicate removal
+      run: |
+        python -c "
+        import generate_blocklist
+        import ipaddress
+
+        generator = generate_blocklist.BlocklistGenerator(dry_run=True)
+
+        # Create list with exact duplicates
+        cidr_list = [
+            ipaddress.IPv4Network('192.168.1.0/24'),
+            ipaddress.IPv4Network('10.0.0.0/8'),
+            ipaddress.IPv4Network('192.168.1.0/24'),  # Duplicate
+            ipaddress.IPv4Network('172.16.0.0/12'),
+            ipaddress.IPv4Network('10.0.0.0/8'),      # Duplicate
+            ipaddress.IPv4Network('192.168.1.0/24'),  # Another duplicate
+        ]
+
+        deduplicated = generator._deduplicate_and_filter_list_v4(cidr_list)
+        
+        # Should have 3 unique CIDR blocks (duplicates removed)
+        assert len(deduplicated) == 3, f'Expected 3 unique entries, got {len(deduplicated)}'
+        
+        # Verify the correct entries are present
+        unique_cidrs = {str(cidr) for cidr in deduplicated}
+        expected = {'192.168.1.0/24', '10.0.0.0/8', '172.16.0.0/12'}
+        assert unique_cidrs == expected, f'Expected {expected}, got {unique_cidrs}'
+        
+        print(f'✓ IPv4 exact duplicate removal test passed')
+        print(f'  Input: 6 entries (3 duplicates)')
+        print(f'  Output: 3 unique entries')
+        print(f'  Entries: {unique_cidrs}')
+        "
+
+    - name: Test IPv6 exact duplicate removal
+      run: |
+        python -c "
+        import generate_blocklist
+        import ipaddress
+
+        generator = generate_blocklist.BlocklistGenerator(dry_run=True)
+
+        # Create list with exact duplicates (independent networks)
+        cidr_list = [
+            ipaddress.IPv6Network('2001:db8::/32'),
+            ipaddress.IPv6Network('2001:db9::/32'),
+            ipaddress.IPv6Network('2001:db8::/32'),      # Duplicate
+            ipaddress.IPv6Network('2001:dbA::/32'),
+            ipaddress.IPv6Network('2001:db9::/32'),      # Duplicate
+        ]
+
+        deduplicated = generator._deduplicate_and_filter_list_v6(cidr_list)
+        
+        # Should have 3 unique CIDR blocks (exact duplicates removed)
+        assert len(deduplicated) == 3, f'Expected 3 unique entries, got {len(deduplicated)}'
+        
+        # Verify the correct entries are present
+        unique_cidrs = {str(cidr) for cidr in deduplicated}
+        expected = {'2001:db8::/32', '2001:db9::/32', '2001:dba::/32'}
+        assert unique_cidrs == expected, f'Expected {expected}, got {unique_cidrs}'
+        
+        print(f'✓ IPv6 exact duplicate removal test passed')
+        print(f'  Input: 5 entries (2 duplicates)')
+        print(f'  Output: 3 unique entries')
+        print(f'  Entries: {unique_cidrs}')
+        "
+
+    - name: Test IPv4 redundant CIDR filtering
+      run: |
+        python -c "
+        import generate_blocklist
+        import ipaddress
+
+        generator = generate_blocklist.BlocklistGenerator(dry_run=True)
+
+        # Create list with redundant (overlapping) CIDR blocks
+        cidr_list = [
+            ipaddress.IPv4Network('10.0.0.0/8'),        # Supernet
+            ipaddress.IPv4Network('10.1.0.0/16'),       # Subnet of 10.0.0.0/8
+            ipaddress.IPv4Network('10.1.1.0/24'),       # Subnet of 10.1.0.0/16
+            ipaddress.IPv4Network('192.168.0.0/16'),    # Supernet
+            ipaddress.IPv4Network('192.168.1.0/24'),    # Subnet of 192.168.0.0/16
+        ]
+
+        deduplicated = generator._deduplicate_and_filter_list_v4(cidr_list)
+        
+        # Should have 2 entries (the supernets, smaller subnets are redundant)
+        assert len(deduplicated) == 2, f'Expected 2 entries after redundancy filtering, got {len(deduplicated)}'
+        
+        # Verify that only supernets remain
+        unique_cidrs = {str(cidr) for cidr in deduplicated}
+        expected = {'10.0.0.0/8', '192.168.0.0/16'}
+        assert unique_cidrs == expected, f'Expected {expected}, got {unique_cidrs}'
+        
+        print(f'✓ IPv4 redundant CIDR filtering test passed')
+        print(f'  Input: 5 entries (3 redundant subnets)')
+        print(f'  Output: 2 entries (only supernets)')
+        print(f'  Entries: {unique_cidrs}')
+        "
+
+    - name: Test IPv6 redundant CIDR filtering
+      run: |
+        python -c "
+        import generate_blocklist
+        import ipaddress
+
+        generator = generate_blocklist.BlocklistGenerator(dry_run=True)
+
+        # Create list with redundant (overlapping) CIDR blocks
+        cidr_list = [
+            ipaddress.IPv6Network('2001:db8::/32'),     # Supernet
+            ipaddress.IPv6Network('2001:db8:1::/48'),   # Subnet of 2001:db8::/32
+            ipaddress.IPv6Network('2001:db8:1:1::/64'), # Subnet of 2001:db8:1::/48
+            ipaddress.IPv6Network('2001:db9::/32'),     # Independent supernet
+            ipaddress.IPv6Network('2001:db9:1::/48'),   # Subnet of 2001:db9::/32
+        ]
+
+        deduplicated = generator._deduplicate_and_filter_list_v6(cidr_list)
+        
+        # Should have 2 entries (supernets only; subnets removed as redundant)
+        assert len(deduplicated) == 2, f'Expected 2 entries after redundancy filtering, got {len(deduplicated)}'
+        
+        # Verify the correct entries (the supernets)
+        unique_cidrs = {str(cidr) for cidr in deduplicated}
+        expected = {'2001:db8::/32', '2001:db9::/32'}
+        assert unique_cidrs == expected, f'Expected {expected}, got {unique_cidrs}'
+        
+        print(f'✓ IPv6 redundant CIDR filtering test passed')
+        print(f'  Input: 5 entries (3 redundant subnets)')
+        print(f'  Output: 2 entries (supernets only)')
+        print(f'  Entries: {unique_cidrs}')
+        "
+
+    - name: Test mixed IPv4 duplicates and redundancy
+      run: |
+        python -c "
+        import generate_blocklist
+        import ipaddress
+
+        generator = generate_blocklist.BlocklistGenerator(dry_run=True)
+
+        # Create list with both exact duplicates AND redundant blocks
+        cidr_list = [
+            ipaddress.IPv4Network('192.168.0.0/16'),
+            ipaddress.IPv4Network('192.168.1.0/24'),
+            ipaddress.IPv4Network('192.168.0.0/16'),    # Exact duplicate
+            ipaddress.IPv4Network('10.0.0.0/8'),
+            ipaddress.IPv4Network('192.168.1.0/24'),    # Exact duplicate
+            ipaddress.IPv4Network('10.1.0.0/16'),       # Redundant (subnet of 10.0.0.0/8)
+            ipaddress.IPv4Network('172.16.0.0/12'),
+        ]
+
+        deduplicated = generator._deduplicate_and_filter_list_v4(cidr_list)
+        
+        # Should have 4 entries:
+        # - 192.168.0.0/16 (supernet, removes 192.168.1.0/24 as redundant)
+        # - 10.0.0.0/8 (supernet, removes 10.1.0.0/16 as redundant)
+        # - 172.16.0.0/12
+        assert len(deduplicated) == 3, f'Expected 3 entries, got {len(deduplicated)}'
+        
+        unique_cidrs = {str(cidr) for cidr in deduplicated}
+        expected = {'192.168.0.0/16', '10.0.0.0/8', '172.16.0.0/12'}
+        assert unique_cidrs == expected, f'Expected {expected}, got {unique_cidrs}'
+        
+        print(f'✓ Mixed IPv4 duplicates and redundancy test passed')
+        print(f'  Input: 7 entries (2 exact duplicates, 2 redundant subnets)')
+        print(f'  Output: 3 entries')
+        print(f'  Entries: {unique_cidrs}')
+        "
+
+    - name: Test IPv4 deduplication performance with large dataset
+      run: |
+        python -c "
+        import generate_blocklist
+        import ipaddress
+        import time
+
+        generator = generate_blocklist.BlocklistGenerator(dry_run=True, verbose=False)
+
+        # Create a large list with many duplicates (simulating real-world scenario)
+        base_networks = [
+            ipaddress.IPv4Network('10.0.0.0/8'),
+            ipaddress.IPv4Network('192.168.0.0/16'),
+            ipaddress.IPv4Network('172.16.0.0/12'),
+            ipaddress.IPv4Network('203.0.113.0/24'),
+        ]
+
+        # Repeat each network multiple times to simulate duplicates
+        cidr_list = []
+        for _ in range(100):
+            cidr_list.extend(base_networks)
+
+        assert len(cidr_list) == 400, 'Should have 400 entries initially'
+
+        start_time = time.time()
+        deduplicated = generator._deduplicate_and_filter_list_v4(cidr_list)
+        elapsed_time = time.time() - start_time
+
+        # Should have 4 unique entries
+        assert len(deduplicated) == 4, f'Expected 4 unique entries, got {len(deduplicated)}'
+        
+        print(f'✓ IPv4 deduplication performance test passed')
+        print(f'  Input: 400 entries (4 unique, 100x repetition)')
+        print(f'  Output: 4 unique entries')
+        print(f'  Processing time: {elapsed_time:.4f} seconds')
+        "
+
+    - name: Test empty and single-entry lists
+      run: |
+        python -c "
+        import generate_blocklist
+        import ipaddress
+
+        generator = generate_blocklist.BlocklistGenerator(dry_run=True)
+
+        # Test empty list
+        empty_v4 = generator._deduplicate_and_filter_list_v4([])
+        assert len(empty_v4) == 0, 'Empty list should return empty'
+        print('✓ Empty list test passed')
+
+        # Test single entry
+        single_entry = [ipaddress.IPv4Network('192.168.1.0/24')]
+        deduplicated = generator._deduplicate_and_filter_list_v4(single_entry)
+        assert len(deduplicated) == 1, 'Single entry should remain'
+        assert str(deduplicated[0]) == '192.168.1.0/24'
+        print('✓ Single entry test passed')
+
+        # Test empty IPv6 list
+        empty_v6 = generator._deduplicate_and_filter_list_v6([])
+        assert len(empty_v6) == 0, 'Empty IPv6 list should return empty'
+        print('✓ Empty IPv6 list test passed')
+        "
+
+
 
   test-network-connectivity:
     runs-on: ubuntu-latest
@@ -263,6 +544,38 @@ jobs:
         assert total_empty == 0, 'Empty data should return empty lists'
         print('Empty data handling test passed')
 
+        # Test domain resolution error handling
+        print('\nTesting domain resolution error handling...')
+        
+        # Test valid domain resolution with google.com
+        google_ips = generator._resolve_domain_to_ips('google.com')
+        assert google_ips, 'google.com should resolve successfully'
+        import ipaddress
+        for ip in google_ips:
+            try:
+                ipaddress.ip_address(ip)
+                print(f'✓ google.com resolved to valid IP: {ip}')
+            except ValueError:
+                assert False, f'google.com resolved to invalid IP: {ip}'
+        
+        # Test with unreachable domain
+        unreachable_ips = generator._resolve_domain_to_ips('definitely-not-a-real-domain-99999.invalid')
+        assert not unreachable_ips, f'Expected no IPs for unreachable domain, got {unreachable_ips}'
+        print('Unreachable domain handling test passed')
+        
+        # Test mixed valid domains and IPs
+        mixed_valid = '''
+        192.168.1.1
+        google.com
+        10.0.0.0/8
+        localhost
+        '''
+        mixed_ipv4, mixed_ipv6 = generator._filter_lines(mixed_valid)
+        mixed_total = len(mixed_ipv4) + len(mixed_ipv6)
+        # Should have at least 2 IPs + google.com + localhost
+        assert mixed_total >= 3, f'Expected at least 3 entries from mixed valid data, got {mixed_total}'
+        print(f'✓ Mixed valid domain/IP test passed: {mixed_total} entries')
+
         # Test with unreachable URL (should be handled gracefully in dry-run)
         try:
             generator._fetch_url('http://definitely-not-a-real-url-12345.invalid')
@@ -286,7 +599,7 @@ jobs:
 
   test-integration:
     runs-on: ubuntu-latest
-    needs: [test, test-network-connectivity, test-error-conditions]
+    needs: [test, test-network-connectivity, test-error-conditions, test-ip-deduplication]
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
